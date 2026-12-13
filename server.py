@@ -775,41 +775,46 @@ class ConnectionsReport:
     """
     servers: dict = field(default_factory=dict)
     problems: list = field(default_factory=list)
+    # Full `mcp__<server>__<tool>` names the user has switched off, from the
+    # file's top-level "blockedTools". Handed to the brain as
+    # `--disallowedTools`, so the model is never offered them at all.
+    blocked_tools: list = field(default_factory=list)
 
 
-def _read_connections_file() -> tuple[dict, list[str]]:
-    """The raw `mcpServers` block, plus anything wrong with the file itself."""
+def _read_connections_file() -> tuple[dict, list[str], object]:
+    """The raw `mcpServers` block, anything wrong with the file itself, and
+    the raw top-level "blockedTools" value (None when absent)."""
     path = data_paths.connections_path()
     try:
         raw = path.read_text()
     except FileNotFoundError:
-        return {}, []          # nothing declared is not a problem
+        return {}, [], None    # nothing declared is not a problem
     except OSError as e:
-        return {}, [f"I could not read {path} ({e})."]
+        return {}, [f"I could not read {path} ({e})."], None
 
     try:
         body = json.loads(raw)
     except ValueError as e:
         return {}, [f"{path} is not valid JSON ({e}), so nothing in it is "
-                    f"connected."]
+                    f"connected."], None
     if not isinstance(body, dict):
-        return {}, [f"{path} must contain a JSON object."]
+        return {}, [f"{path} must contain a JSON object."], None
 
     block = body.get("mcpServers")
     if block is None:
         # Almost always the inner half of a README's snippet pasted straight
         # in. It looks exactly like nothing happening, so name it.
         return {}, [f"{path} has no \"mcpServers\" block, so nothing in it is "
-                    f"connected — the servers go inside one."]
+                    f"connected — the servers go inside one."], None
     if not isinstance(block, dict):
-        return {}, [f"The \"mcpServers\" entry in {path} must be an object."]
-    return block, []
+        return {}, [f"The \"mcpServers\" entry in {path} must be an object."], None
+    return block, [], body.get("blockedTools")
 
 
 def declared_connections() -> ConnectionsReport:
     """The user's own MCP servers, validated, with a sentence for each one
     refused. Never raises: a mangled file must not stop JARVIS starting."""
-    block, problems = _read_connections_file()
+    block, problems, blocked = _read_connections_file()
     report = ConnectionsReport(problems=list(problems))
     for name, entry in block.items():
         label = f'"{name}"' if name else "an unnamed entry"
@@ -835,7 +840,52 @@ def declared_connections() -> ConnectionsReport:
                 f"nothing for me to start — I left it out.")
             continue
         report.servers[name] = entry
+    report.blocked_tools = _blocked_tools(blocked, report)
     return report
+
+
+# One full tool name: `mcp__<server>__<tool>`. The server half is held to the
+# same rule as a declared server's name; the tool half to the characters MCP
+# tool names actually use.
+_BLOCKED_TOOL_RE = re.compile(r"mcp__([A-Za-z0-9][A-Za-z0-9._-]{0,63})__([A-Za-z0-9_.-]{1,128})")
+
+
+def _blocked_tools(raw, report: ConnectionsReport) -> list[str]:
+    """The "blockedTools" list, validated. Anything refused becomes a sentence
+    in `report.problems` — a block that silently did nothing would leave the
+    user believing a tool was off when it was not.
+
+    Blocking is the one direction that is always safe to honour, so a valid
+    name is kept even when the reason it might be wrong is only a typo in the
+    server half; that case is named, not dropped."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        report.problems.append(
+            "\"blockedTools\" in your connections file must be a list of tool "
+            "names, so I blocked nothing from it.")
+        return []
+    kept: list[str] = []
+    for item in raw:
+        m = _BLOCKED_TOOL_RE.fullmatch(item) if isinstance(item, str) else None
+        if m is None or "__" in m.group(1):
+            report.problems.append(
+                f"{_plain_name(str(item), 'An entry')} in \"blockedTools\" is not "
+                f"a tool name of the form mcp__server__tool, so it blocks nothing.")
+            continue
+        server_name = m.group(1)
+        if server_name == RESERVED_SERVER_NAME:
+            report.problems.append(
+                f"{item} is one of my own tools; \"blockedTools\" is for the "
+                f"services you connect, so I left it on.")
+            continue
+        if server_name not in report.servers:
+            report.problems.append(
+                f"{item} is blocked, but no server called {server_name} is "
+                f"connected — check the spelling against your mcpServers names.")
+        if item not in kept:
+            kept.append(item)
+    return kept
 
 
 # What the last `_write_mcp_config` actually handed the brain. The `connections`
@@ -866,6 +916,8 @@ def _write_mcp_config(home: Path) -> Path:
         log.warning("connections: %s", problem)
     if LAST_CONNECTIONS.servers:
         log.info("connections: %s", ", ".join(sorted(LAST_CONNECTIONS.servers)))
+    if LAST_CONNECTIONS.blocked_tools:
+        log.info("connections: blocked %s", ", ".join(LAST_CONNECTIONS.blocked_tools))
 
     servers = dict(LAST_CONNECTIONS.servers)
     # Written LAST so it cannot be displaced whatever the file says. The
@@ -955,6 +1007,7 @@ async def start_brain_and_speech() -> None:
     # Exactly the servers `_write_mcp_config` accepted — so what is merged into
     # the config and what the allowlist grants can never disagree.
     config.connections = sorted(LAST_CONNECTIONS.servers)
+    config.disallowed_tools = list(LAST_CONNECTIONS.blocked_tools)
     brain_instance = Brain(config)
     brain_instance.on_state(_on_brain_state)
     # The other half of the handover: the brain reads the last real journal
@@ -6205,6 +6258,18 @@ def tool_connections(args: dict) -> str:
     if stowaways:
         lines.append("Running but NOT permitted, because it is not in your "
                      "connections file: " + ", ".join(stowaways) + ".")
+    blocked = list(LAST_CONNECTIONS.blocked_tools)
+    if blocked:
+        # Checked against what the CLI actually offered, not assumed: a block
+        # the CLI did not honour must be said out loud, because the user is
+        # relying on it (a mail server's send action, say).
+        live = set(getattr(brain, "live_tools", []) or [])
+        leaked = [t for t in blocked if t in live]
+        lines.append("Blocked at your request: " + ", ".join(blocked) + ".")
+        if leaked:
+            lines.append("WARNING: these blocked tools are STILL being offered "
+                         "to me, so the block is not working: "
+                         + ", ".join(leaked) + ".")
     lines.extend(problems)
 
     tool_count = sum(len(tools_of(s)) for s in connected)

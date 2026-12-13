@@ -82,6 +82,20 @@ def test_command_has_exact_flags(tmp_path):
     assert "--mcp-config" not in cmd
 
 
+def test_blocked_tools_are_passed_as_disallowed_tools(tmp_path):
+    """connections.json's "blockedTools" reaches the CLI as one
+    --disallowedTools argument, and the allowlist is untouched by it."""
+    import brain
+    b = brain.Brain(_config(tmp_path, connections=["gmail"],
+                            disallowed_tools=["mcp__gmail__send_message",
+                                              "mcp__gmail__forward"]))
+    cmd = b.command()
+    assert cmd[cmd.index("--disallowedTools") + 1] == (
+        "mcp__gmail__send_message,mcp__gmail__forward")
+    assert cmd.count("--disallowedTools") == 1
+    assert "mcp__gmail" in cmd[cmd.index("--tools") + 1].split(",")
+
+
 def test_model_defaults_to_sonnet_and_env_overrides(tmp_path, monkeypatch):
     import brain
     assert brain.BrainConfig.from_env(tmp_path).model == "sonnet"
