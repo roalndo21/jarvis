@@ -48,6 +48,12 @@ def client(monkeypatch, tmp_path):
         return b"MP3:" + text.encode()
 
     monkeypatch.setattr(server, "_synth_for_speech", fake_synth)
+    # The clock stamp in front of every user turn would land in FakeBrain's
+    # echo and in `turns`; these tests are about the words, so it is off here
+    # and tested on its own (test_every_user_turn_carries_the_current_time).
+    real_with_clock = server._with_clock
+    monkeypatch.setattr(server, "_with_clock", lambda text: text)
+    server._real_with_clock = real_with_clock
     server._last_greeting_time = time.time()          # suppress the greeting by default
     # The voice page's own Origin. /ws/voice refuses any other, because a
     # socket that reaches _handle_utterance speaks with origin="user".
@@ -347,3 +353,27 @@ def test_without_the_wake_word_nothing_reaches_the_brain(client, monkeypatch):
         seen = _drain_until(ws, lambda m: m["type"] == "audio")
         assert seen[-1]["text"] == "Echo: JARVIS what time is it."
         assert [t for t, _ in server.brain_instance.turns] == ["JARVIS what time is it"]
+
+
+def test_every_user_turn_carries_the_current_time(client, monkeypatch):
+    """The brain lives for hours and only its launch prompt said the time, so
+    "what time is it?" was a guess. Each spoken turn now starts with the clock."""
+    c, server = client
+    monkeypatch.setattr(server, "_with_clock", server._real_with_clock)
+    monkeypatch.setattr(server, "_clock_stamp", lambda: "[Now: Monday, December 14, 2026, 4:21 PM CST]")
+    with c.websocket_connect("/ws/voice") as ws:
+        ws.receive_json(); ws.receive_json()
+        ws.send_json({"type": "transcript", "text": "what time is it", "isFinal": True})
+        _drain_until(ws, lambda m: m["type"] == "audio")
+    assert server.brain_instance.turns == [
+        ("[Now: Monday, December 14, 2026, 4:21 PM CST]\nwhat time is it", "user")]
+
+
+def test_the_clock_stamp_is_the_real_local_time(client):
+    from datetime import datetime
+    c, server = client
+    stamp = server._clock_stamp()
+    now = datetime.now().astimezone()
+    assert stamp.startswith("[Now: ") and stamp.endswith("]")
+    assert now.strftime("%A") in stamp and str(now.year) in stamp
+    assert " 0" not in stamp.split(", ")[-1][:2]     # "4:21 PM", never "04:21 PM"

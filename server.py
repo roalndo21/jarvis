@@ -1722,6 +1722,23 @@ class _OneLinePerTurn:
             self._sink(text)
 
 
+def _clock_stamp() -> str:
+    """The wall-clock line put in front of every spoken user turn.
+
+    The brain is one long-lived process: its launch prompt says when the
+    session STARTED, and hours later that is all it knows, so "what time is
+    it?" came back as a guess. Stamping each turn costs no tool call and no
+    latency. Module-level so tests can pin it."""
+    now = datetime.now().astimezone()
+    hour = now.strftime("%I").lstrip("0")
+    return f"[Now: {now.strftime('%A, %B')} {now.day}, {now.year}, {hour}:{now.strftime('%M %p %Z')}]"
+
+
+def _with_clock(text: str) -> str:
+    """`text` as the brain receives it: the clock stamp on its own line first."""
+    return f"{_clock_stamp()}\n{text}"
+
+
 async def _handle_utterance(text: str) -> None:
     """One user utterance → one brain turn → streamed speech. Runs as a task so
     the socket loop keeps receiving `played` acks and interim text meanwhile."""
@@ -1743,7 +1760,7 @@ async def _handle_utterance(text: str) -> None:
         try:
             try:
                 hold = _OneLinePerTurn(lambda d: speech.feed(utt, d))
-                result = await brain_instance.turn(text, origin="user",
+                result = await brain_instance.turn(_with_clock(text), origin="user",
                                                    on_delta=hold.delta,
                                                    on_tool=hold.tool_started)
                 hold.finish()    # the one line this turn is allowed
