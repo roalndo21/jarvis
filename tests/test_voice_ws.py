@@ -280,3 +280,70 @@ def test_fmt_reset_names_the_day_when_it_is_not_today(client):
     assert far.endswith(" at 10 AM") and any(ch.isdigit() for ch in far.split(" at ")[0])
     assert server._fmt_reset(None) == "later"
     assert server._fmt_reset("not a time") == "later"
+
+
+# -- wake word ---------------------------------------------------------------
+
+def test_wake_word_off_by_default_answers_everything(client):
+    c, server = client
+    assert server.WAKE_WORDS == ()
+    assert server.is_addressed("hello there", words=(), window=30, speaking=False,
+                               since_played=float("inf"), since_addressed=float("inf"))
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Jarvis what time is it", True),
+    ("what time is it, JARVIS?", True),
+    ("hey jarvis", True),
+    ("what time is it", False),
+    ("jarvisville is a town", False),       # a word that only starts with it
+])
+def test_wake_word_must_be_a_whole_word(client, text, expected):
+    _, server = client
+    assert server.is_addressed(text, words=("jarvis",), window=30, speaking=False,
+                               since_played=float("inf"),
+                               since_addressed=float("inf")) is expected
+
+
+@pytest.mark.parametrize("speaking, since_played, since_addressed, expected", [
+    (True, float("inf"), float("inf"), True),    # he is talking: a reply/barge-in
+    (False, 5.0, float("inf"), True),            # he just finished speaking
+    (False, float("inf"), 10.0, True),           # the user just spoke to him
+    (False, 31.0, 45.0, False),                  # conversation has gone quiet
+])
+def test_follow_up_window_needs_no_wake_word(client, speaking, since_played,
+                                             since_addressed, expected):
+    _, server = client
+    assert server.is_addressed("and tomorrow?", words=("jarvis",), window=30,
+                               speaking=speaking, since_played=since_played,
+                               since_addressed=since_addressed) is expected
+
+
+@pytest.mark.parametrize("raw, words", [
+    ("", ()), ("jarvis", ("jarvis",)), (" Jarvis , J.A.R.V.I.S ", ("jarvis", "j.a.r.v.i.s")),
+])
+def test_wake_words_are_parsed_from_the_setting(client, raw, words):
+    _, server = client
+    assert server._parse_wake_words(raw) == words
+
+
+@pytest.mark.parametrize("raw, seconds", [
+    ("30", 30.0), ("12.5", 12.5), ("soon", 30.0), ("-1", 30.0), ("nan", 30.0), ("99999", 30.0),
+])
+def test_wake_window_setting_falls_back_to_30_seconds(client, raw, seconds):
+    _, server = client
+    assert server._parse_wake_window(raw) == seconds
+
+
+def test_without_the_wake_word_nothing_reaches_the_brain(client, monkeypatch):
+    c, server = client
+    monkeypatch.setattr(server, "WAKE_WORDS", ("jarvis",))
+    monkeypatch.setattr(server, "_last_addressed", float("-inf"))
+    with c.websocket_connect("/ws/voice") as ws:
+        ws.receive_json(); ws.receive_json()
+        ws.send_json({"type": "transcript", "text": "the tv says hello", "isFinal": True})
+        # "travis" is corrected to JARVIS before the check, so it counts
+        ws.send_json({"type": "transcript", "text": "travis what time is it", "isFinal": True})
+        seen = _drain_until(ws, lambda m: m["type"] == "audio")
+        assert seen[-1]["text"] == "Echo: JARVIS what time is it."
+        assert [t for t, _ in server.brain_instance.turns] == ["JARVIS what time is it"]

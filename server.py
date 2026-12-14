@@ -498,6 +498,54 @@ async def synthesize_speech(text: str) -> Optional[bytes]:
 
 MUTE_MIC_DURING_SPEECH = os.getenv("JARVIS_MUTE_MIC_DURING_SPEECH", "false").lower() in ("1", "true", "yes")
 
+
+# -- Wake word ---------------------------------------------------------------
+#
+# Off unless JARVIS_WAKE_WORD is set. The browser's recogniser cannot tell
+# WHOSE voice it heard — a television, a phone call or another person in the
+# room all arrive as the same kind of transcript — so the nearest honest thing
+# to "only answer me" is "only answer when addressed by name".
+#
+# Addressed means the sentence contains a wake word, OR the conversation is
+# still open: JARVIS is speaking, his audio ended less than JARVIS_WAKE_WINDOW
+# seconds ago, or the user was last heard (and answered) less than that ago.
+# So a back-and-forth flows without repeating his name every sentence.
+#
+# Gated on the FINAL transcript only. Interim barge-in is untouched: it can
+# only fire while he is speaking, which is inside the window anyway.
+def _parse_wake_words(raw: str) -> tuple[str, ...]:
+    return tuple(w.strip().lower() for w in raw.split(",") if w.strip())
+
+
+def _parse_wake_window(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        return 30.0
+    return value if value == value and 0 <= value <= 3600 else 30.0
+
+
+WAKE_WORDS = _parse_wake_words(os.getenv("JARVIS_WAKE_WORD", ""))
+WAKE_WINDOW_SEC = _parse_wake_window(os.getenv("JARVIS_WAKE_WINDOW", "30"))
+_last_addressed = float("-inf")   # time.monotonic() of the last accepted turn
+
+
+def says_wake_word(text: str, words: tuple[str, ...]) -> bool:
+    lowered = text.lower()
+    return any(re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", lowered)
+               for w in words)
+
+
+def is_addressed(text: str, *, words: tuple[str, ...], window: float,
+                 speaking: bool, since_played: float,
+                 since_addressed: float) -> bool:
+    """Whether a final transcript is meant for JARVIS. Pure, for the tests."""
+    if not words:
+        return True
+    if says_wake_word(text, words) or speaking:
+        return True
+    return since_played < window or since_addressed < window
+
 voice_clients: set[WebSocket] = set()
 brain_instance: Optional[Brain] = None
 speech: Optional[SpeechScheduler] = None
@@ -6662,7 +6710,7 @@ async def voice_handler(ws: WebSocket):
         _enqueue(queue, {"type": "config", "muteMicDuringSpeech": MUTE_MIC_DURING_SPEECH})
         _enqueue(queue, {"type": "status", "state": "idle"})
 
-        global _last_greeting_time
+        global _last_greeting_time, _last_addressed
         if speech is not None and time.time() - _last_greeting_time > 60:
             _last_greeting_time = time.time()
             await speech.say(_greeting(), Priority.NORMAL)
@@ -6720,6 +6768,13 @@ async def voice_handler(ws: WebSocket):
                 text = apply_speech_corrections(str(msg.get("text", "")).strip())
                 if not text:
                     continue
+                if not is_addressed(
+                        text, words=WAKE_WORDS, window=WAKE_WINDOW_SEC,
+                        speaking=speech.is_speaking,
+                        since_played=speech.seconds_since_last_played(),
+                        since_addressed=time.monotonic() - _last_addressed):
+                    log.info(f"User (no wake word, ignored): {text}")
+                    continue
                 verdict = await speech.user_final(text)
                 if verdict == "replay":
                     # "Say that again": resend what was already synthesized —
@@ -6741,6 +6796,7 @@ async def voice_handler(ws: WebSocket):
                     log.info(f"User ({verdict}, ignored, {ago}): {text}")
                     continue
                 log.info(f"User: {text}")
+                _last_addressed = time.monotonic()
                 if _is_fresh_start(text):
                     _spawn(_start_fresh())
                     continue
