@@ -302,6 +302,11 @@ class BrainConfig:
     # Names of the MCP servers the user declared for themselves, as accepted
     # by server.py's `declared_connections`. Empty on the ordinary install.
     connections: list[str] = field(default_factory=list)
+    # Full `mcp__<server>__<tool>` names from connections.json's
+    # "blockedTools" (server.py validates them). Passed as `--disallowedTools`
+    # so the model is never offered them — e.g. a mail server's send action,
+    # when the user wants drafts only.
+    disallowed_tools: list[str] = field(default_factory=list)
     extra_args: list[str] = field(default_factory=list)
 
     @classmethod
@@ -754,6 +759,8 @@ class Brain:
         ]
         if c.mcp_config:
             cmd += ["--mcp-config", str(c.mcp_config)]
+        if c.disallowed_tools:
+            cmd += ["--disallowedTools", ",".join(c.disallowed_tools)]
         cmd += list(c.extra_args)
         return cmd
 

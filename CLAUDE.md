@@ -160,6 +160,13 @@ JARVIS builds**. It is only this repository's own copies that are gone.
   never spawns it (every test sets this)
 - `JARVIS_MUTE_MIC_DURING_SPEECH` (optional, default false) — fallback if echo
   rejection is not enough with a given microphone
+- `JARVIS_WAKE_WORD` (optional, default off) — comma-separated words (e.g.
+  `jarvis`). When set, a final transcript is ignored unless it contains one,
+  or the conversation is still open (see `JARVIS_WAKE_WINDOW`). The browser
+  recogniser cannot tell voices apart, so this is how "only answer me" is
+  approximated. Interim barge-in is unaffected (`server.is_addressed`)
+- `JARVIS_WAKE_WINDOW` (optional, default 30) — seconds after JARVIS last
+  spoke, or the user was last answered, during which no wake word is needed
 - `FISH_API_KEY` (required) — Fish Audio TTS
 - `FISH_VOICE_ID` (optional) — Voice model ID
 - `USER_NAME` (optional) — Your name for JARVIS to use

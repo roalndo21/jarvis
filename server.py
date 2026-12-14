@@ -498,6 +498,54 @@ async def synthesize_speech(text: str) -> Optional[bytes]:
 
 MUTE_MIC_DURING_SPEECH = os.getenv("JARVIS_MUTE_MIC_DURING_SPEECH", "false").lower() in ("1", "true", "yes")
 
+
+# -- Wake word ---------------------------------------------------------------
+#
+# Off unless JARVIS_WAKE_WORD is set. The browser's recogniser cannot tell
+# WHOSE voice it heard — a television, a phone call or another person in the
+# room all arrive as the same kind of transcript — so the nearest honest thing
+# to "only answer me" is "only answer when addressed by name".
+#
+# Addressed means the sentence contains a wake word, OR the conversation is
+# still open: JARVIS is speaking, his audio ended less than JARVIS_WAKE_WINDOW
+# seconds ago, or the user was last heard (and answered) less than that ago.
+# So a back-and-forth flows without repeating his name every sentence.
+#
+# Gated on the FINAL transcript only. Interim barge-in is untouched: it can
+# only fire while he is speaking, which is inside the window anyway.
+def _parse_wake_words(raw: str) -> tuple[str, ...]:
+    return tuple(w.strip().lower() for w in raw.split(",") if w.strip())
+
+
+def _parse_wake_window(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        return 30.0
+    return value if value == value and 0 <= value <= 3600 else 30.0
+
+
+WAKE_WORDS = _parse_wake_words(os.getenv("JARVIS_WAKE_WORD", ""))
+WAKE_WINDOW_SEC = _parse_wake_window(os.getenv("JARVIS_WAKE_WINDOW", "30"))
+_last_addressed = float("-inf")   # time.monotonic() of the last accepted turn
+
+
+def says_wake_word(text: str, words: tuple[str, ...]) -> bool:
+    lowered = text.lower()
+    return any(re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", lowered)
+               for w in words)
+
+
+def is_addressed(text: str, *, words: tuple[str, ...], window: float,
+                 speaking: bool, since_played: float,
+                 since_addressed: float) -> bool:
+    """Whether a final transcript is meant for JARVIS. Pure, for the tests."""
+    if not words:
+        return True
+    if says_wake_word(text, words) or speaking:
+        return True
+    return since_played < window or since_addressed < window
+
 voice_clients: set[WebSocket] = set()
 brain_instance: Optional[Brain] = None
 speech: Optional[SpeechScheduler] = None
@@ -775,41 +823,46 @@ class ConnectionsReport:
     """
     servers: dict = field(default_factory=dict)
     problems: list = field(default_factory=list)
+    # Full `mcp__<server>__<tool>` names the user has switched off, from the
+    # file's top-level "blockedTools". Handed to the brain as
+    # `--disallowedTools`, so the model is never offered them at all.
+    blocked_tools: list = field(default_factory=list)
 
 
-def _read_connections_file() -> tuple[dict, list[str]]:
-    """The raw `mcpServers` block, plus anything wrong with the file itself."""
+def _read_connections_file() -> tuple[dict, list[str], object]:
+    """The raw `mcpServers` block, anything wrong with the file itself, and
+    the raw top-level "blockedTools" value (None when absent)."""
     path = data_paths.connections_path()
     try:
         raw = path.read_text()
     except FileNotFoundError:
-        return {}, []          # nothing declared is not a problem
+        return {}, [], None    # nothing declared is not a problem
     except OSError as e:
-        return {}, [f"I could not read {path} ({e})."]
+        return {}, [f"I could not read {path} ({e})."], None
 
     try:
         body = json.loads(raw)
     except ValueError as e:
         return {}, [f"{path} is not valid JSON ({e}), so nothing in it is "
-                    f"connected."]
+                    f"connected."], None
     if not isinstance(body, dict):
-        return {}, [f"{path} must contain a JSON object."]
+        return {}, [f"{path} must contain a JSON object."], None
 
     block = body.get("mcpServers")
     if block is None:
         # Almost always the inner half of a README's snippet pasted straight
         # in. It looks exactly like nothing happening, so name it.
         return {}, [f"{path} has no \"mcpServers\" block, so nothing in it is "
-                    f"connected — the servers go inside one."]
+                    f"connected — the servers go inside one."], None
     if not isinstance(block, dict):
-        return {}, [f"The \"mcpServers\" entry in {path} must be an object."]
-    return block, []
+        return {}, [f"The \"mcpServers\" entry in {path} must be an object."], None
+    return block, [], body.get("blockedTools")
 
 
 def declared_connections() -> ConnectionsReport:
     """The user's own MCP servers, validated, with a sentence for each one
     refused. Never raises: a mangled file must not stop JARVIS starting."""
-    block, problems = _read_connections_file()
+    block, problems, blocked = _read_connections_file()
     report = ConnectionsReport(problems=list(problems))
     for name, entry in block.items():
         label = f'"{name}"' if name else "an unnamed entry"
@@ -835,7 +888,52 @@ def declared_connections() -> ConnectionsReport:
                 f"nothing for me to start — I left it out.")
             continue
         report.servers[name] = entry
+    report.blocked_tools = _blocked_tools(blocked, report)
     return report
+
+
+# One full tool name: `mcp__<server>__<tool>`. The server half is held to the
+# same rule as a declared server's name; the tool half to the characters MCP
+# tool names actually use.
+_BLOCKED_TOOL_RE = re.compile(r"mcp__([A-Za-z0-9][A-Za-z0-9._-]{0,63})__([A-Za-z0-9_.-]{1,128})")
+
+
+def _blocked_tools(raw, report: ConnectionsReport) -> list[str]:
+    """The "blockedTools" list, validated. Anything refused becomes a sentence
+    in `report.problems` — a block that silently did nothing would leave the
+    user believing a tool was off when it was not.
+
+    Blocking is the one direction that is always safe to honour, so a valid
+    name is kept even when the reason it might be wrong is only a typo in the
+    server half; that case is named, not dropped."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        report.problems.append(
+            "\"blockedTools\" in your connections file must be a list of tool "
+            "names, so I blocked nothing from it.")
+        return []
+    kept: list[str] = []
+    for item in raw:
+        m = _BLOCKED_TOOL_RE.fullmatch(item) if isinstance(item, str) else None
+        if m is None or "__" in m.group(1):
+            report.problems.append(
+                f"{_plain_name(str(item), 'An entry')} in \"blockedTools\" is not "
+                f"a tool name of the form mcp__server__tool, so it blocks nothing.")
+            continue
+        server_name = m.group(1)
+        if server_name == RESERVED_SERVER_NAME:
+            report.problems.append(
+                f"{item} is one of my own tools; \"blockedTools\" is for the "
+                f"services you connect, so I left it on.")
+            continue
+        if server_name not in report.servers:
+            report.problems.append(
+                f"{item} is blocked, but no server called {server_name} is "
+                f"connected — check the spelling against your mcpServers names.")
+        if item not in kept:
+            kept.append(item)
+    return kept
 
 
 # What the last `_write_mcp_config` actually handed the brain. The `connections`
@@ -866,6 +964,8 @@ def _write_mcp_config(home: Path) -> Path:
         log.warning("connections: %s", problem)
     if LAST_CONNECTIONS.servers:
         log.info("connections: %s", ", ".join(sorted(LAST_CONNECTIONS.servers)))
+    if LAST_CONNECTIONS.blocked_tools:
+        log.info("connections: blocked %s", ", ".join(LAST_CONNECTIONS.blocked_tools))
 
     servers = dict(LAST_CONNECTIONS.servers)
     # Written LAST so it cannot be displaced whatever the file says. The
@@ -955,6 +1055,7 @@ async def start_brain_and_speech() -> None:
     # Exactly the servers `_write_mcp_config` accepted — so what is merged into
     # the config and what the allowlist grants can never disagree.
     config.connections = sorted(LAST_CONNECTIONS.servers)
+    config.disallowed_tools = list(LAST_CONNECTIONS.blocked_tools)
     brain_instance = Brain(config)
     brain_instance.on_state(_on_brain_state)
     # The other half of the handover: the brain reads the last real journal
@@ -1621,6 +1722,23 @@ class _OneLinePerTurn:
             self._sink(text)
 
 
+def _clock_stamp() -> str:
+    """The wall-clock line put in front of every spoken user turn.
+
+    The brain is one long-lived process: its launch prompt says when the
+    session STARTED, and hours later that is all it knows, so "what time is
+    it?" came back as a guess. Stamping each turn costs no tool call and no
+    latency. Module-level so tests can pin it."""
+    now = datetime.now().astimezone()
+    hour = now.strftime("%I").lstrip("0")
+    return f"[Now: {now.strftime('%A, %B')} {now.day}, {now.year}, {hour}:{now.strftime('%M %p %Z')}]"
+
+
+def _with_clock(text: str) -> str:
+    """`text` as the brain receives it: the clock stamp on its own line first."""
+    return f"{_clock_stamp()}\n{text}"
+
+
 async def _handle_utterance(text: str) -> None:
     """One user utterance → one brain turn → streamed speech. Runs as a task so
     the socket loop keeps receiving `played` acks and interim text meanwhile."""
@@ -1642,7 +1760,7 @@ async def _handle_utterance(text: str) -> None:
         try:
             try:
                 hold = _OneLinePerTurn(lambda d: speech.feed(utt, d))
-                result = await brain_instance.turn(text, origin="user",
+                result = await brain_instance.turn(_with_clock(text), origin="user",
                                                    on_delta=hold.delta,
                                                    on_tool=hold.tool_started)
                 hold.finish()    # the one line this turn is allowed
@@ -6205,6 +6323,18 @@ def tool_connections(args: dict) -> str:
     if stowaways:
         lines.append("Running but NOT permitted, because it is not in your "
                      "connections file: " + ", ".join(stowaways) + ".")
+    blocked = list(LAST_CONNECTIONS.blocked_tools)
+    if blocked:
+        # Checked against what the CLI actually offered, not assumed: a block
+        # the CLI did not honour must be said out loud, because the user is
+        # relying on it (a mail server's send action, say).
+        live = set(getattr(brain, "live_tools", []) or [])
+        leaked = [t for t in blocked if t in live]
+        lines.append("Blocked at your request: " + ", ".join(blocked) + ".")
+        if leaked:
+            lines.append("WARNING: these blocked tools are STILL being offered "
+                         "to me, so the block is not working: "
+                         + ", ".join(leaked) + ".")
     lines.extend(problems)
 
     tool_count = sum(len(tools_of(s)) for s in connected)
@@ -6597,7 +6727,7 @@ async def voice_handler(ws: WebSocket):
         _enqueue(queue, {"type": "config", "muteMicDuringSpeech": MUTE_MIC_DURING_SPEECH})
         _enqueue(queue, {"type": "status", "state": "idle"})
 
-        global _last_greeting_time
+        global _last_greeting_time, _last_addressed
         if speech is not None and time.time() - _last_greeting_time > 60:
             _last_greeting_time = time.time()
             await speech.say(_greeting(), Priority.NORMAL)
@@ -6655,6 +6785,13 @@ async def voice_handler(ws: WebSocket):
                 text = apply_speech_corrections(str(msg.get("text", "")).strip())
                 if not text:
                     continue
+                if not is_addressed(
+                        text, words=WAKE_WORDS, window=WAKE_WINDOW_SEC,
+                        speaking=speech.is_speaking,
+                        since_played=speech.seconds_since_last_played(),
+                        since_addressed=time.monotonic() - _last_addressed):
+                    log.info(f"User (no wake word, ignored): {text}")
+                    continue
                 verdict = await speech.user_final(text)
                 if verdict == "replay":
                     # "Say that again": resend what was already synthesized —
@@ -6676,6 +6813,7 @@ async def voice_handler(ws: WebSocket):
                     log.info(f"User ({verdict}, ignored, {ago}): {text}")
                     continue
                 log.info(f"User: {text}")
+                _last_addressed = time.monotonic()
                 if _is_fresh_start(text):
                     _spawn(_start_fresh())
                     continue
