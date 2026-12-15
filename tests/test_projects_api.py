@@ -30,6 +30,15 @@ def wired(monkeypatch, tmp_path):
     importlib.reload(run_store)
     import server as server_module
     importlib.reload(server_module)
+
+    # Never start the real session watcher: it polls the Claude Code
+    # sessions really running on this machine, and tests swap in a `_Watcher`
+    # that has no `stop()`, so a started one would be left running.
+    async def nothing(*a, **k):
+        return None
+
+    monkeypatch.setattr(server_module, "start_session_watcher", nothing)
+    monkeypatch.setattr(server_module, "stop_session_watcher", nothing)
     run_store.init_db()
     return server_module, run_store
 
